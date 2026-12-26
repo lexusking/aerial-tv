@@ -15,12 +15,15 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "app.orchard.tv"
+        // Private forks can be installed beside the upstream-signed app without deleting its data.
+        val packageId = providers.gradleProperty("aerialApplicationId").getOrElse("app.orchard.tv")
+        applicationId = packageId
+        resValue("string", "revival_account_type", packageId)
         // Android 5.0. Compose 1.10 and later need 6.0, so the Compose BOM below stays on 1.9.
         minSdk = 21
         targetSdk = 34
-        versionCode = 199
-        versionName = "2.36"
+        versionCode = 201
+        versionName = "2.36-lexus.2"
         // `./gradlew -Pdiag ...`: a build for one reporter's TV whose logcat shows no app lines;
         // see system/DiagLog.kt.
         val diag = project.hasProperty("diag")
