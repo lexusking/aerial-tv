@@ -64,9 +64,10 @@ import app.orchard.tv.settings.Restricted
  * 6, Hisense VIDAA's 聚好看), the app in front is also read from usage stats once a second (see
  * foregroundCheck).
  *
- * Both only act while Aerial is not the resolved HOME app; once it is, the system does the work.
- * The service reads window-change events and, on those TVs, which app is in front; it never reads
- * screen content.
+ * The system normally does the work when Aerial is the resolved HOME app, except for firmware
+ * that loses Home's task after cleaning. The service reads window-change events and, on legacy
+ * Whaley, checks only whether an active window root exists; it never inspects text, controls or
+ * descendants.
  */
 class HomeGuardService : AccessibilityService() {
 
@@ -261,6 +262,131 @@ class HomeGuardService : AccessibilityService() {
     private var foregroundQueried = false
     private val usageThread = lazy { android.os.HandlerThread("AerialGuardUsage").apply { start() } }
     private val usageWorker by lazy { Handler(usageThread.value.looper) }
+
+    /**
+     * Whaley W50A / Android 5.0.2: the stock cleaner force-stops third-party Home, then finishes
+     * without a window change. The revived guard still names the cleaner, and usage events are
+     * empty, so leaving the app in front leaves a black screen. This firmware also leaves the
+     * finishing cleaner process marked foreground after its window disappears. Process importance
+     * therefore only arms recovery; active-root presence proves when the UI has gone. Only this
+     * installed system cleaner is watched, for at most one minute; no node content is inspected.
+     */
+    private val cleanerRecovery = CleanerRecovery()
+    private var cleanerRecoveryGeneration = 0L
+    private var cleanerWindowSample = "unset"
+    private var cleanerTracksWindows = false
+    private val legacyCleanerAvailable by lazy {
+        Build.VERSION.SDK_INT == Build.VERSION_CODES.LOLLIPOP && runCatching {
+            val info = packageManager.getApplicationInfo(CleanerRecovery.PACKAGE, 0)
+            info.flags and ApplicationInfo.FLAG_SYSTEM != 0 &&
+                packageManager.checkPermission("android.permission.FORCE_STOP_PACKAGES", CleanerRecovery.PACKAGE) == PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+    }
+
+    private fun cancelCleanerRecovery() {
+        cleanerRecovery.cancel()
+        cleanerRecoveryGeneration++
+        handler.removeCallbacks(cleanerRecoveryCheck)
+        if (cleanerTracksWindows) {
+            cleanerTracksWindows = false
+            runCatching {
+                val info = serviceInfo ?: return@runCatching
+                info.flags = info.flags and AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS.inv()
+                serviceInfo = info
+            }
+        }
+    }
+
+    private fun noteCleanerWindow(pkg: String) {
+        if (!legacyCleanerAvailable || !isDefaultHome()) return
+        val wasActive = cleanerRecovery.active
+        cleanerRecovery.onWindow(pkg, SystemClock.uptimeMillis())
+        if (wasActive && !cleanerRecovery.active) cancelCleanerRecovery()
+        if (!wasActive && cleanerRecovery.active) {
+            cleanerRecoveryGeneration++
+            cleanerWindowSample = "unset"
+            runCatching {
+                val info = serviceInfo ?: return@runCatching
+                if (info.flags and AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS == 0) {
+                    info.flags = info.flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+                    serviceInfo = info
+                    cleanerTracksWindows = true
+                }
+            }
+            DiagLog.i("guard: stock cleaner in front; watching for its exit after Home was stopped")
+            handler.post(cleanerRecoveryCheck)
+        }
+    }
+
+    private fun cleanerVisibleByProcess(): Boolean? = runCatching {
+        getSystemService<ActivityManager>()?.runningAppProcesses
+            ?.firstOrNull { it.processName == CleanerRecovery.PACKAGE }
+            ?.let { it.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE }
+    }.getOrNull()
+
+    private fun activeWindowPresent(): Boolean? {
+        val capabilities = serviceInfo?.capabilities ?: 0
+        return CleanerRecovery.windowVisible(
+            capabilities and AccessibilityServiceInfo.CAPABILITY_CAN_RETRIEVE_WINDOW_CONTENT != 0,
+        ) {
+            // Do not read any node properties, text or children. The returned node is immediately
+            // recycled; only its existence matters when the cleaner's stale task leaves no window.
+            val root = rootInActiveWindow
+            val present = root != null
+            @Suppress("DEPRECATION")
+            root?.recycle()
+            present
+        }
+    }
+
+    private val cleanerRecoveryCheck = object : Runnable {
+        override fun run() {
+            if (!cleanerRecovery.active) return
+            if (destroyed || screenOff || !isDefaultHome() || !GuardSetup.isUserUnlocked(this@HomeGuardService)) {
+                cancelCleanerRecovery()
+                return
+            }
+            val generation = cleanerRecoveryGeneration
+            usageWorker.post {
+                val visible = activeWindowPresent()
+                handler.post answer@ {
+                    if (destroyed || generation != cleanerRecoveryGeneration) return@answer
+                    val sample = when (visible) { true -> "present"; false -> "absent"; null -> "unknown" }
+                    if (sample != cleanerWindowSample) {
+                        cleanerWindowSample = sample
+                        DiagLog.i("guard: cleaner recovery active window is $sample")
+                    }
+                    when (cleanerRecovery.sample(
+                        SystemClock.uptimeMillis(), visible,
+                        getSystemService<PowerManager>()?.isInteractive == true && !screenOff,
+                        aerialResumed,
+                    )) {
+                        CleanerRecovery.Decision.WAIT -> handler.postDelayed(this, 500L)
+                        CleanerRecovery.Decision.STOP -> cancelCleanerRecovery()
+                        CleanerRecovery.Decision.RETURN_HOME -> {
+                            cancelCleanerRecovery()
+                            DiagLog.i("guard: stock cleaner exited; restoring Aerial after its task was removed")
+                            goHome()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun watchCleanerAfterBinding() {
+        if (!legacyCleanerAvailable || !isDefaultHome() || screenOff) return
+        // A late service binding may miss the cleaner's window event. Arm only after positively
+        // seeing its process visible, and do not override an activity that arrived during the query.
+        usageWorker.post {
+            val visible = cleanerVisibleByProcess()
+            handler.post {
+                if (!destroyed && visible == true && (lastWindow == null || lastWindow?.first == CleanerRecovery.PACKAGE)) {
+                    noteCleanerWindow(CleanerRecovery.PACKAGE)
+                }
+            }
+        }
+    }
 
     /**
      * Where Aerial is the default Home, the guard answers the stock launcher with a Home press of
@@ -660,6 +786,7 @@ class HomeGuardService : AccessibilityService() {
             screenOff = intent.action == Intent.ACTION_SCREEN_OFF
             updateKeyFilter()
             if (screenOff) {
+                cancelCleanerRecovery()
                 // Credential storage, like the Home note below: not while locked.
                 if (GuardSetup.isUserUnlocked(this@HomeGuardService)) BootOpen.noteScreenOff(this@HomeGuardService)
                 if (GuardSetup.offInStandby(this@HomeGuardService)) GuardSetup.stepOutForStandby(this@HomeGuardService)
@@ -678,8 +805,8 @@ class HomeGuardService : AccessibilityService() {
      * Wake from standby: the firmware may put the Home chooser in front before the guard is
      * delivering events again, and no window change ever follows it (XGIMI H3S, pig_chivalrous,
      * Android 9: three minutes with the chooser holding the focus and not one accessibility event
-     * seen, 2026-11-19). canRetrieveWindowContent is off, so usage stats are the only front the
-     * guard can read there: they are read again a few times after the screen lights, and while
+     * seen, 2026-11-19). Window contents are not inspected, so usage stats identify the front
+     * there: they are read again a few times after the screen lights, and while
      * Aerial stays behind, Back closes the chooser, which resumes Aerial.
      */
     private var chooserCheckRun = 0
@@ -1237,6 +1364,7 @@ class HomeGuardService : AccessibilityService() {
             boundAwakeAt = SystemClock.elapsedRealtime()
         }
         restartForegroundCheck()
+        watchCleanerAfterBinding()
         // Unlocked while binding: what was skipped above at once, whether or not the broadcast follows.
         if (unlockPending && GuardSetup.isUserUnlocked(this)) onUserUnlocked("user unlocked while binding")
         if (!GuardSetup.isUserUnlocked(this)) {
@@ -1609,6 +1737,7 @@ class HomeGuardService : AccessibilityService() {
 
     override fun onDestroy() {
         destroyed = true
+        cancelCleanerRecovery()
         if (usageThread.isInitialized()) usageThread.value.quitSafely()
         handler.removeCallbacks(refreshHomesAfterPackageChange)
         handler.removeCallbacks(removeBanner)
@@ -2340,6 +2469,7 @@ class HomeGuardService : AccessibilityService() {
             }
         }
         if (!GuardSetup.isUserUnlocked(this)) return
+        if (isActivity(pkg, cls)) noteCleanerWindow(pkg)
         // XGIMI (Android 9): with no default Home set, Home from Aerial puts the Home chooser in front,
         // and frontAfterHome reaches it only FRONT_AFTER_HOME_MS later (issue #44). Its own start then
         // came through 4.4 s later; with the chooser closed first it would come through at once, but
